@@ -194,6 +194,222 @@ final class TransferProgress: NSObject, URLSessionDownloadDelegate {
                     didFinishDownloadingTo location: URL) {}
 }
 
+// Parallel segmented download over HTTP Range requests. A 1-byte probe
+// learns the total size and whether the server honours Range; the file is
+// then fetched as several segments concurrently (each written to its own
+// part file) and joined in order. All delegate callbacks run on one serial
+// queue, so the shared state below needs no locks. When Range is not
+// honoured the caller falls back to a plain single download.
+final class ParallelDownloader: NSObject, URLSessionDataDelegate {
+    enum Outcome {
+        case joined
+        case rangeUnsupported
+    }
+
+    private final class Segment {
+        let index: Int
+        let expected: Int64
+        let file: URL
+        var handle: FileHandle?
+        var received: Int64 = 0
+        var finished = false
+        init(index: Int, expected: Int64, file: URL) {
+            self.index = index; self.expected = expected; self.file = file
+        }
+    }
+
+    private let report: @Sendable (Double) -> Void
+    private var session: URLSession!
+    private var continuation: CheckedContinuation<Outcome, Error>?
+    private var resumed = false
+    private var probeTask: URLSessionDataTask?
+    private var probeTotal: Int64 = -1
+    private var segments: [Int: Segment] = [:]   // taskIdentifier -> segment
+    private var totalSize: Int64 = 0
+    private var receivedTotal: Int64 = 0
+    private var destination: URL?
+
+    init(report: @escaping @Sendable (Double) -> Void) { self.report = report }
+
+    func download(_ url: URL, to destination: URL) async throws -> Outcome {
+        self.destination = destination
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 3600
+        config.urlCache = nil
+        config.httpMaximumConnectionsPerHost = 8
+        let queue = OperationQueue()
+        queue.maxConcurrentOperationCount = 1
+        session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
+        defer { session.finishTasksAndInvalidate() }
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                self.continuation = continuation
+                var request = URLRequest(url: url)
+                request.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+                let task = self.session.dataTask(with: request)
+                self.probeTask = task
+                task.resume()
+            }
+        }, onCancel: { self.session.invalidateAndCancel() })
+    }
+
+    private func resumeOnce(_ result: Result<Outcome, Error>) {
+        guard !resumed, let continuation else { return }
+        resumed = true
+        self.continuation = nil
+        continuation.resume(with: result)
+    }
+
+    private func fail(_ error: Error) {
+        session.invalidateAndCancel()
+        cleanupParts()
+        resumeOnce(.failure(error))
+    }
+
+    private func cleanupParts() {
+        for segment in segments.values {
+            try? segment.handle?.close()
+            try? FileManager.default.removeItem(at: segment.file)
+        }
+    }
+
+    private func startSegments(url: URL, total: Int64) {
+        totalSize = total
+        let target: Int64 = 8 * 1024 * 1024
+        let count = Int(min(8, max(2, total / target)))
+        let base = total / Int64(count)
+        guard let destination else {
+            fail(ServiceError(message: "並列ダウンロードの内部状態が不正です。"))
+            return
+        }
+        var start: Int64 = 0
+        for index in 0..<count {
+            let end = index == count - 1 ? total - 1 : start + base - 1
+            let part = URL(fileURLWithPath: destination.path + ".part\(index)")
+            try? FileManager.default.removeItem(at: part)
+            FileManager.default.createFile(atPath: part.path, contents: nil)
+            let segment = Segment(index: index, expected: end - start + 1, file: part)
+            var request = URLRequest(url: url)
+            request.setValue("bytes=\(start)-\(end)", forHTTPHeaderField: "Range")
+            let task = session.dataTask(with: request)
+            segments[task.taskIdentifier] = segment
+            task.resume()
+            start = end + 1
+        }
+    }
+
+    private func finishIfComplete() {
+        guard segments.values.allSatisfy({ $0.finished }) else { return }
+        for segment in segments.values {
+            try? segment.handle?.close()
+            segment.handle = nil
+            guard segment.received == segment.expected else {
+                fail(ServiceError(message: "並列ダウンロードの分割サイズが一致しませんでした。"))
+                return
+            }
+        }
+        guard let destination else { return }
+        do {
+            try? FileManager.default.removeItem(at: destination)
+            FileManager.default.createFile(atPath: destination.path, contents: nil)
+            let out = try FileHandle(forWritingTo: destination)
+            for index in 0..<segments.count {
+                guard let segment = segments.values.first(where: { $0.index == index }) else {
+                    throw ServiceError(message: "並列ダウンロードの分割が不足しています。")
+                }
+                let input = try FileHandle(forReadingFrom: segment.file)
+                while let chunk = try input.read(upToCount: 1024 * 1024), !chunk.isEmpty {
+                    try out.write(contentsOf: chunk)
+                }
+                try input.close()
+                try? FileManager.default.removeItem(at: segment.file)
+            }
+            try out.close()
+            report(1)
+            resumeOnce(.success(.joined))
+        } catch {
+            fail(error)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                    didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        guard let http = response as? HTTPURLResponse else {
+            if dataTask == probeTask { fail(ServiceError(message: "動画の取得でHTTP応答を確認できませんでした。")) }
+            completionHandler(.cancel)
+            return
+        }
+        if dataTask == probeTask {
+            if http.statusCode == 206,
+               let range = http.value(forHTTPHeaderField: "Content-Range"),
+               let total = range.split(separator: "/").last.flatMap({ Int64($0) }), total > 0 {
+                probeTotal = total
+            } else if http.statusCode == 200 {
+                probeTotal = -1
+            } else {
+                fail(ServiceError(message: "動画の取得に失敗しました（HTTP \(http.statusCode)）。"))
+            }
+            completionHandler(.cancel)
+            return
+        }
+        guard http.statusCode == 206 else {
+            // A segment answered without a partial response: Range was not
+            // honoured after all. Abandon the parallel attempt cleanly.
+            session.invalidateAndCancel()
+            cleanupParts()
+            resumeOnce(.success(.rangeUnsupported))
+            completionHandler(.cancel)
+            return
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard let segment = segments[dataTask.taskIdentifier] else { return }
+        do {
+            if segment.handle == nil { segment.handle = try FileHandle(forWritingTo: segment.file) }
+            try segment.handle?.write(contentsOf: data)
+            segment.received += Int64(data.count)
+            receivedTotal += Int64(data.count)
+            if totalSize > 0 { report(Double(receivedTotal) / Double(totalSize)) }
+        } catch {
+            fail(error)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        if task == probeTask {
+            if probeTotal > 0 {
+                if probeTotal > 2 * 1024 * 1024 * 1024 {
+                    fail(ServiceError(message: "取得したファイルが空か、1ファイル2GiBの上限を超えています。"))
+                } else if probeTotal >= 16 * 1024 * 1024, let url = task.originalRequest?.url {
+                    startSegments(url: url, total: probeTotal)
+                } else {
+                    resumeOnce(.success(.rangeUnsupported))
+                }
+            } else if !resumed {
+                // Probe answered 200 (Range ignored) or was cancelled after a
+                // header read: either way the plain path takes over.
+                if let error, (error as NSError).code != NSURLErrorCancelled {
+                    fail(error)
+                } else {
+                    resumeOnce(.success(.rangeUnsupported))
+                }
+            }
+            return
+        }
+        guard let segment = segments[task.taskIdentifier] else { return }
+        if let error {
+            if !resumed { fail(error) }
+            return
+        }
+        segment.finished = true
+        finishIfComplete()
+    }
+}
+
 @MainActor
 enum PhotosVideoSaver {
     static func save(_ url: URL) async throws {
@@ -346,7 +562,7 @@ final class VideoStore: ObservableObject {
                 throw ServiceError(message: "X動画の解析にFxEmbedを利用するには、下の確認スイッチをオンにしてください。")
             }
             diagnostics = ""
-            record("アプリ v1.5.2 / \(isX ? "X" : "YouTube") / 画質上限 \(height)p")
+            record("アプリ v1.6.0 / \(isX ? "X" : "YouTube") / 画質上限 \(height)p")
             busy = true
             startedAt = Date()
             etaSeconds = nil; progressSamples = []
@@ -370,6 +586,29 @@ final class VideoStore: ObservableObject {
     func download(_ url: URL, to destination: URL, label: String, slotStart: Double = 0, slotEnd: Double = 1) async throws {
         guard url.scheme == "https" else { throw ServiceError(message: "取得元がHTTPSではありません。") }
         status = label; phaseCeiling = slotEnd; setOverall(slotStart)
+        // First try a parallel segmented download (Range requests). Large
+        // files from YouTube/X are throttled per connection, so fetching
+        // segments concurrently is much faster; small files and servers
+        // without Range support fall through to the plain download below.
+        let parallel = ParallelDownloader { [weak self] progress in
+            Task { @MainActor in self?.setOverall(slotStart + (slotEnd - slotStart) * progress) }
+        }
+        do {
+            if try await parallel.download(url, to: destination) == .joined {
+                try Task.checkCancellation()
+                let size = try destination.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= 2 * 1024 * 1024 * 1024 else {
+                    try? FileManager.default.removeItem(at: destination)
+                    throw ServiceError(message: "取得したファイルが空か、1ファイル2GiBの上限を超えています。")
+                }
+                record("並列ダウンロードで取得しました")
+                return
+            }
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            record("並列ダウンロードに失敗。通常の取得に切り替えます: \(diagnosticError(error))")
+            try? FileManager.default.removeItem(at: destination)
+        }
         let delegate = TransferProgress { [weak self] progress in
             Task { @MainActor in
                 if let progress { self?.setOverall(slotStart + (slotEnd - slotStart) * progress) }
